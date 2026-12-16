@@ -11,6 +11,16 @@ fail() {
     exit 1
 }
 
+expect_usage_failure() {
+    description=$1
+    shift
+    if "$binary" "$@" > "$test_dir/stdout" 2> "$test_dir/stderr"; then
+        fail "$description was accepted"
+    fi
+    grep -q '^Usage:' "$test_dir/stderr" || fail "$description did not print usage"
+    [ ! -s "$test_dir/stdout" ] || fail "$description wrote to stdout"
+}
+
 binary="$test_dir/binary_file_reader"
 cc -std=c11 -Wall -Wextra -Wpedantic \
     "$project_dir/binary_file_reader_and_writer/main.c" -o "$binary"
@@ -29,6 +39,42 @@ done
 cmp "$test_dir/input" "$test_dir/stdout" || fail 'binary contents were not copied exactly'
 [ ! -s "$test_dir/stderr" ] || fail 'successful read produced diagnostics'
 
+for buffer_size in 1 17 4096; do
+    "$binary" "$test_dir/input" --buffer-size "$buffer_size" \
+        > "$test_dir/stdout" 2> "$test_dir/stderr"
+    cmp "$test_dir/input" "$test_dir/stdout" || \
+        fail "buffer size $buffer_size did not preserve binary contents"
+    [ ! -s "$test_dir/stderr" ] || \
+        fail "buffer size $buffer_size produced diagnostics"
+done
+
+dd if="$test_dir/input" of="$test_dir/offset-expected" bs=1 skip=7 2>/dev/null
+"$binary" "$test_dir/input" --offset 7 > "$test_dir/stdout" 2> "$test_dir/stderr"
+cmp "$test_dir/offset-expected" "$test_dir/stdout" || \
+    fail 'offset-only read did not return the source suffix'
+[ ! -s "$test_dir/stderr" ] || fail 'offset-only read produced diagnostics'
+
+dd if="$test_dir/input" of="$test_dir/range-expected" bs=1 skip=7 count=19 2>/dev/null
+"$binary" "$test_dir/input" --offset 7 --length 19 --buffer-size 3 \
+    > "$test_dir/stdout" 2> "$test_dir/stderr"
+cmp "$test_dir/range-expected" "$test_dir/stdout" || \
+    fail 'offset and length did not return the requested range'
+[ ! -s "$test_dir/stderr" ] || fail 'range read produced diagnostics'
+
+"$binary" "$test_dir/input" --offset 7 --length 0 \
+    > "$test_dir/stdout" 2> "$test_dir/stderr"
+[ ! -s "$test_dir/stdout" ] || fail 'zero-length read produced output'
+[ ! -s "$test_dir/stderr" ] || fail 'zero-length read produced diagnostics'
+
+input_size=$(wc -c < "$test_dir/input")
+eof_offset=$((input_size - 5))
+dd if="$test_dir/input" of="$test_dir/eof-expected" bs=1 skip="$eof_offset" 2>/dev/null
+"$binary" "$test_dir/input" --offset "$eof_offset" --length 20 \
+    > "$test_dir/stdout" 2> "$test_dir/stderr"
+cmp "$test_dir/eof-expected" "$test_dir/stdout" || \
+    fail 'range extending past EOF was not truncated'
+[ ! -s "$test_dir/stderr" ] || fail 'EOF-truncated range produced diagnostics'
+
 if "$binary" > "$test_dir/stdout" 2> "$test_dir/stderr"; then
     fail 'missing argument was accepted'
 fi
@@ -38,6 +84,26 @@ if "$binary" "$test_dir/empty" extra > "$test_dir/stdout" 2> "$test_dir/stderr";
     fail 'extra argument was accepted'
 fi
 grep -q '^Usage:' "$test_dir/stderr" || fail 'extra-argument usage message was absent'
+
+expect_usage_failure 'zero buffer size' "$test_dir/input" --buffer-size 0
+expect_usage_failure 'malformed buffer size' "$test_dir/input" --buffer-size 12x
+expect_usage_failure 'negative offset' "$test_dir/input" --offset -1
+expect_usage_failure 'out-of-range offset' "$test_dir/input" \
+    --offset 18446744073709551615
+expect_usage_failure 'malformed length' "$test_dir/input" --length 12x
+expect_usage_failure 'negative length' "$test_dir/input" --length -1
+expect_usage_failure 'missing buffer-size value' "$test_dir/input" --buffer-size
+expect_usage_failure 'missing offset value' "$test_dir/input" --offset
+expect_usage_failure 'missing length value' "$test_dir/input" --length
+expect_usage_failure 'unknown option' "$test_dir/input" --unknown 1
+expect_usage_failure 'duplicate buffer-size option' "$test_dir/input" \
+    --buffer-size 8 --buffer-size 16
+expect_usage_failure 'duplicate offset option' "$test_dir/input" \
+    --offset 1 --offset 2
+expect_usage_failure 'duplicate length option' "$test_dir/input" \
+    --length 1 --length 2
+expect_usage_failure 'out-of-range buffer size' "$test_dir/input" \
+    --buffer-size 18446744073709551616
 
 if "$binary" "$test_dir/missing" > "$test_dir/stdout" 2> "$test_dir/stderr"; then
     fail 'missing file was accepted'
